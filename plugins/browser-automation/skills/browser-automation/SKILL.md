@@ -86,6 +86,9 @@ substitute for `screenshot` when you need to see the page.
 trusted JavaScript with Puppeteer-style DevBrowser APIs, not a sandbox.
 `--script-file` requires `--script-host <host-id>` naming the source host explicitly. Browser file
 operations and `localhost` refer to the browser host. Transfer files explicitly.
+On desktop builds with automatic download support, files downloaded by
+automation are saved to separate directories under `Downloads/bb-automation`
+on the desktop host. Verify the completed file there before reporting success.
 
 Stop cancels running and queued work and releases desktop control. Cancellation
 and timeout stop the session too; open a new session to resume. A run whose

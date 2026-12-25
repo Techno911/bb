@@ -69,6 +69,10 @@ notification behavior but cannot forward activation tokens.
 Electron downloads its development runtime lazily; the desktop test command
 installs it before starting parallel workers.
 
+Manual browser downloads use Electron's native save dialog. Downloads started
+by desktop browser automation save directly to a unique directory inside
+`Downloads/bb-automation` on the desktop host.
+
 The macOS bundle declares macOS 13 as its minimum. The release feed generator
 writes the corresponding Darwin kernel minimum, 22.0.0, into both JSON and YAML
 update feeds. Run it before publishing release artifacts so older Macs reject

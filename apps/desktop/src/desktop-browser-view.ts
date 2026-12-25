@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { buildDesktopContextMenuTemplate } from "./desktop-context-menu.js";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
+import { saveDesktopBrowserAutomationDownload } from "./desktop-browser-downloads.js";
 import { setDesktopBrowserServerActive } from "./desktop-browser-throttling.js";
 import {
   BaseWindow,
@@ -522,6 +523,8 @@ export function createDesktopBrowserViewManager(
   const automationControlled = new WeakSet<WebContents>();
   const leasedPages = new WeakSet<WebContents>();
   const downloadingPages = new WeakMap<WebContents, number>();
+  const downloadEntries = new WeakMap<WebContents, BrowserViewEntry>();
+  const downloadOpeners = new WeakMap<WebContents, BrowserViewEntry>();
   const coldTabs = new WeakMap<
     Map<string, BrowserViewEntry>,
     Map<string, ColdBrowserTab>
@@ -816,12 +819,38 @@ export function createDesktopBrowserViewManager(
       });
   }
 
+  function isAutomationDownload(contents: WebContents): boolean {
+    const entry = downloadEntries.get(contents);
+    const opener = downloadOpeners.get(contents);
+    if (automationControlled.has(contents) || leasedPages.has(contents)) {
+      return true;
+    }
+    if (entry?.visible) return false;
+    if (entry?.agentOwned) return true;
+    return (
+      opener !== undefined &&
+      (automationControlled.has(opener.webContents) ||
+        leasedPages.has(opener.webContents) ||
+        (opener.agentOwned && !opener.visible))
+    );
+  }
+
   function ensureHardenedSession(): Session {
     if (hardenedSession !== null) {
       return hardenedSession;
     }
     const browserSession = session.fromPartition(partition);
-    browserSession.on("will-download", (_event, item, contents) => {
+    browserSession.on("will-download", (event, item, contents) => {
+      if (contents === undefined) return;
+      if (isAutomationDownload(contents)) {
+        try {
+          saveDesktopBrowserAutomationDownload(item);
+        } catch {
+          event.preventDefault();
+          console.warn("Could not save an automated browser download");
+          return;
+        }
+      }
       downloadingPages.set(contents, (downloadingPages.get(contents) ?? 0) + 1);
       item.once("done", () => {
         const remaining = (downloadingPages.get(contents) ?? 1) - 1;
@@ -946,6 +975,7 @@ export function createDesktopBrowserViewManager(
       ),
     };
     const popupWindow = new BrowserWindow(popupOptions);
+    downloadOpeners.set(popupWindow.webContents, entry);
     popupWindows.add(popupWindow);
     entry.popupWindows.add(popupWindow);
     popupWindow.once("closed", () => {
@@ -1136,6 +1166,7 @@ export function createDesktopBrowserViewManager(
               view,
             });
             child.agentOwned = entry.agentOwned;
+            downloadOpeners.set(child.webContents, entry);
             applyEntryDesiredBounds(child, hostWindow);
             applyEntryVisibility(child, hostWindow);
             if (!options.webContents) loadBrowserUrl(child, details.url);
@@ -1371,6 +1402,7 @@ export function createDesktopBrowserViewManager(
       pendingOperations: 0,
       restoration: null,
     };
+    downloadEntries.set(entry.webContents, entry);
     wireWebContents(args.hostWindow, args.tabId, entry);
     args.hostWindow.contentView.addChildView(view);
     entries.set(browserViewKey(args.hostWindow, args.tabId), entry);

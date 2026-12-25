@@ -7,7 +7,7 @@ import { clipboard, Menu, shell } from "electron";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
@@ -228,7 +228,11 @@ interface FakeSessionEvent {
 
 type FakeSessionListener = (
   event: FakeSessionEvent,
-  item: { once(event: "done", listener: () => void): void },
+  item: {
+    getFilename?(): string;
+    setSavePath?(path: string): void;
+    once(event: "done", listener: () => void): void;
+  },
   contents: object | undefined,
 ) => void;
 
@@ -938,6 +942,7 @@ const electronMock = vi.hoisted(() => {
   const fakeParkingWindows: FakeBaseWindow[] = [];
 
   return {
+    getPath: vi.fn<(name: string) => string>(),
     showMessageBox: vi.fn(),
     askForMediaAccess: vi.fn(),
     fakeCapturedImage,
@@ -985,6 +990,7 @@ const electronMock = vi.hoisted(() => {
 });
 
 vi.mock("electron", () => ({
+  app: { getPath: electronMock.getPath },
   clipboard: { writeText: vi.fn() },
   shell: { openExternal: vi.fn() },
   Menu: {
@@ -1391,6 +1397,87 @@ function createCdpAdapterFixture() {
 }
 
 describe("DesktopBrowserCdpAdapter", () => {
+  it("saves only automation downloads without a dialog", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-desktop-downloads-"));
+    electronMock.getPath.mockReturnValue(root);
+    const { manager, hostWindow, page, scope, view } =
+      createCdpAdapterFixture();
+    try {
+      const emitDownload =
+        electronMock.fakeSessions[0]?.willDownloadListeners[0];
+      if (!emitDownload) throw new Error("Missing browser download handler");
+      const event = { preventDefault: vi.fn() };
+      const item = {
+        getFilename: () => "../report.pptx",
+        setSavePath: vi.fn<(path: string) => void>(),
+        once: vi.fn(),
+      };
+      emitDownload(event, item, view.webContents);
+      expect(item.setSavePath).not.toHaveBeenCalled();
+
+      page.attach();
+      emitDownload(event, item, view.webContents);
+      const popup = view.webContents.emitWindowOpen(
+        "https://example.com/file",
+        {
+          disposition: "new-window",
+        },
+      );
+      popup.createWindow?.({});
+      const popupWindow = electronMock.fakeWindows[0];
+      if (!popupWindow) throw new Error("Missing browser popup");
+      emitDownload(event, item, popupWindow.webContents);
+      page.detach();
+      emitDownload(event, item, view.webContents);
+      emitDownload(event, item, popupWindow.webContents);
+      expect(item.setSavePath).toHaveBeenCalledTimes(2);
+
+      const borrowed = manager.listTabs(scope)[0];
+      if (!borrowed) throw new Error("Missing tab to lease");
+      manager.setTabLeased({ ...scope, ...borrowed }, true);
+      const foreground = view.webContents.emitWindowOpen(
+        "https://example.com/report",
+        { disposition: "foreground-tab" },
+      );
+      const child = foreground.createWindow?.({});
+      if (!child) throw new Error("Missing child browser tab");
+      emitDownload(event, item, child);
+      manager.setTabLeased({ ...scope, ...borrowed }, false);
+
+      manager.createTab({
+        hostWindow,
+        tabId: "browser:download",
+        threadId: scope.threadId,
+        url: "about:blank",
+        viewport: { width: 640, height: 400 },
+      });
+      const hidden = manager
+        .getAutomationTabs(scope)
+        .find((tab) => tab.tabId === "browser:download");
+      if (!hidden) throw new Error("Missing hidden browser tab");
+      emitDownload(event, item, hidden.webContents);
+      expect(item.setSavePath).toHaveBeenCalledTimes(4);
+      const paths = item.setSavePath.mock.calls.map(([path]) => path);
+      expect(new Set(paths).size).toBe(4);
+      for (const path of paths) {
+        expect(basename(path)).toBe("report.pptx");
+        expect(dirname(dirname(path))).toBe(join(root, "bb-automation"));
+      }
+
+      const inaccessibleRoot = join(root, "file");
+      await writeFile(inaccessibleRoot, "not a directory");
+      electronMock.getPath.mockReturnValue(inaccessibleRoot);
+      emitDownload(event, item, hidden.webContents);
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(item.setSavePath).toHaveBeenCalledTimes(4);
+    } finally {
+      page.detach();
+      manager.destroyAll();
+      electronMock.getPath.mockReset();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it.each(["complete", "timeout"])(
     "requests frames only while a native screenshot is pending: %s",
     async (outcome) => {
